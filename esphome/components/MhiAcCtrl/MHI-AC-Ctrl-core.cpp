@@ -6,11 +6,9 @@
 #include <ranges>
 #include <span>
 
-#include "driver/spi_slave.h"
 #include "driver/gpio.h"
-#include "driver/gpio_filter.h"
-#include "soc/spi_periph.h"
-#include "driver/rmt_rx.h"
+#include "esp_timer.h"
+#include "soc/gpio_struct.h"
 
 //#undef LOG_LOCAL_LEVEL
 //#define LOG_LOCAL_LEVEL ESP_LOG_VERBOSE
@@ -36,15 +34,12 @@ static bool active_mode = false;
 
 namespace mhi_ac {
 
-// Needs length that is a multiple of 4
-using spi_dma_buf_t = std::array<uint8_t, MHI_FRAME_LEN_LONG + 4 - (MHI_FRAME_LEN_LONG % 4)>;
-
-static DMA_ATTR spi_dma_buf_t miso_buf;
-static DMA_ATTR spi_dma_buf_t mosi_buf;
-
-static rmt_channel_handle_t rmt_rx_chan;
-static rmt_receive_config_t rmt_recv_cfg = {};
-static rmt_symbol_word_t rmt_buf[SOC_RMT_MEM_WORDS_PER_CHANNEL];
+static std::array<uint8_t, MHI_FRAME_LEN_LONG> miso_buf;
+static std::array<uint8_t, MHI_FRAME_LEN_LONG> mosi_buf;
+static uint8_t mosi_pin;
+static uint8_t miso_pin;
+static uint8_t sclk_pin;
+static size_t frame_len;
 
 static uint32_t frame_errors = 0;
 
@@ -52,20 +47,50 @@ Energy energy(230);
 SpiState spi_state;
 operation_data::State operation_data_state;
 
-static bool IRAM_ATTR rmt_on_recv_done_callback(rmt_channel_handle_t channel, const rmt_rx_done_event_data_t *edata, void *user_ctx)
-{
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+static inline bool IRAM_ATTR gpio_read(uint8_t pin) {
+  return pin < 32 ? (GPIO.in >> pin) & 1U : (GPIO.in1.val >> (pin - 32)) & 1U;
+}
 
-    // Trigger Chip Select low->high->low
-    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, spi_periph_signal[RCV_HOST].spics_in, false);
-    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ZERO_INPUT, spi_periph_signal[RCV_HOST].spics_in, false);
+static inline void IRAM_ATTR gpio_write(uint8_t pin, bool high) {
+  if (pin < 32) {
+    if (high) GPIO.out_w1ts = 1U << pin;
+    else GPIO.out_w1tc = 1U << pin;
+  } else {
+    if (high) GPIO.out1_w1ts.val = 1U << (pin - 32);
+    else GPIO.out1_w1tc.val = 1U << (pin - 32);
+  }
+}
 
-    // Start detecting next SPI clock idle
-    rmt_receive(rmt_rx_chan, rmt_buf, sizeof(rmt_buf), &rmt_recv_cfg);
+static inline void IRAM_ATTR wait_for_level(uint8_t pin, bool level) {
+  while (gpio_read(pin) != level) {}
+}
 
-    vTaskNotifyGiveFromISR(mhi_comm_task_handle, &xHigherPriorityTaskWoken);
+static bool software_spi_transaction() {
+  const int64_t deadline = esp_timer_get_time() + 100000;
+  int64_t high_since = esp_timer_get_time();
 
-    return xHigherPriorityTaskWoken;
+  // MHI frames are separated by a long idle-high gap. Synchronising here
+  // avoids entering halfway through a frame without requiring chip select.
+  while (esp_timer_get_time() < deadline) {
+    if (!gpio_read(sclk_pin)) high_since = esp_timer_get_time();
+    else if (esp_timer_get_time() - high_since >= 5000) break;
+  }
+  if (esp_timer_get_time() >= deadline) return false;
+
+  portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+  portENTER_CRITICAL(&mux);
+  for (size_t byte = 0; byte < frame_len; byte++) {
+    uint8_t input = 0;
+    for (uint8_t bit = 1; bit != 0; bit <<= 1) {
+      wait_for_level(sclk_pin, false);
+      gpio_write(miso_pin, miso_buf[byte] & bit);
+      wait_for_level(sclk_pin, true);
+      if (gpio_read(mosi_pin)) input |= bit;
+    }
+    mosi_buf[byte] = input;
+  }
+  portEXIT_CRITICAL(&mux);
+  return true;
 }
 
 bool SpiState::snapshot_semaphore_take() {
@@ -212,7 +237,7 @@ float SpiState::current_temperature_get() const {
 
 void SpiState::external_room_temperature_set(float value) {
   xSemaphoreTake(this->miso_semaphore_handle_, portMAX_DELAY);
-  if(isnan(value)) {
+  if(std::isnan(value)) {
     this->miso_frame_[DB3] = 0xff;
     ESP_LOGD(TAG, "Disabled external room temperature sensor");
   } else {
@@ -394,26 +419,11 @@ static int validate_frame(std::span<uint8_t, MHI_FRAME_LEN_LONG> mosi_frame, uin
 
 static void mhi_comm_task(void *arg)
 {
-    esp_err_t err = 0;
     bool double_frame = false;
 
-    spi_slave_transaction_t spi_slave_trans;
-
-    //Set up a transaction of MHI_FRAME_LEN bytes to send/receive
-    spi_slave_trans.length = mosi_buf.size() * 8;
-    spi_slave_trans.tx_buffer = &miso_buf;
-    spi_slave_trans.rx_buffer = &mosi_buf;
-
-    // Start RMT receiver. Missed frames from now on will be counted as frame_errors
-    rmt_receive(rmt_rx_chan, rmt_buf, sizeof(rmt_buf), &rmt_recv_cfg);
-
     while(1) {
-        if (err) {
-            ESP_LOGW(TAG, "error %i . trans len: %i", err, spi_slave_trans.trans_len);
-            frame_errors++;
-        }
-        err = 0;
-
+        // Leave time for ESPHome's API/OTA tasks between the 20 Hz MHI frames.
+        vTaskDelay(pdMS_TO_TICKS(10));
         double_frame = !double_frame;
 
         if(!active_mode) {
@@ -445,42 +455,14 @@ static void mhi_comm_task(void *arg)
           miso_buf[CBL2] = tx_checksum;
         }
 
-        // Wait for clock idle via RMT
-        uint32_t frames_received = ulTaskNotifyTake( pdTRUE, pdMS_TO_TICKS(10000));
-        if(frames_received == 0) {
-          // ulTaskNotifyTake timed out
-          ESP_LOGE(TAG, "No SPI clock detected");
-          frame_errors += 1;
-          continue;
-        } else if(active_mode && frames_received > 1) {
-          // Add missed frames to frame_errors
-          frame_errors += frames_received - 1;
-          ESP_LOGE(TAG, "Missed %u frames", frames_received - 1);
-        }
-
-        // We're ready, wait on the SPI transaction to happen
-        err = spi_slave_transmit(RCV_HOST, &spi_slave_trans, pdMS_TO_TICKS(10000));
-        if(err) {
-          if(err == ESP_ERR_TIMEOUT) {
-            frame_errors++;
-            ESP_LOGE(TAG, "SPI transaction timeout.");
-          } else {
-            frame_errors++;
-            ESP_LOGE(TAG, "get_trans_result error: %i", err);
-          }
+        if(!software_spi_transaction()) {
+          frame_errors++;
+          ESP_LOGW(TAG, "SPI clock timeout");
           continue;
         }
-
-        // Transaction must be of a supported length
-        if(spi_slave_trans.trans_len != MHI_FRAME_LEN_LONG * 8
-            && spi_slave_trans.trans_len != MHI_FRAME_LEN_SHORT * 8) {
-          err = true;
-          continue;
-        }
-        const size_t trans_len_bytes = spi_slave_trans.trans_len / 8;
 
         // Validate SPI transaction
-        err = validate_frame(std::span{mosi_buf}.first<MHI_FRAME_LEN_LONG>(), trans_len_bytes);
+        int err = validate_frame(std::span{mosi_buf}.first<MHI_FRAME_LEN_LONG>(), frame_len);
         if(err != 0) {
           frame_errors++;
           continue;
@@ -537,88 +519,30 @@ static void mhi_comm_task(void *arg)
 }
 
 void init(const Config& config) {
-    esp_err_t err;
-
     spi_state.use_long_frame(config.use_long_frame);
-
-    // configuration for the SPI bus
-    spi_bus_config_t buscfg = {
-        .mosi_io_num = config.mosi_pin,
-        .miso_io_num = config.miso_pin,
-        .sclk_io_num = config.sclk_pin,
-        .quadwp_io_num = -1,
-        .quadhd_io_num = -1,
-        .data4_io_num = -1,
-        .data5_io_num = -1,
-        .data6_io_num = -1,
-        .data7_io_num = -1,
-        .data_io_default_level = false,
-        .max_transfer_sz = 0,
-        .flags = SPICOMMON_BUSFLAG_GPIO_PINS | SPICOMMON_BUSFLAG_SLAVE,
-        .isr_cpu_id = ESP_INTR_CPU_AFFINITY_AUTO,
-        .intr_flags = 0,
-    };
-
-    // configuration for the SPI slave interface
-    spi_slave_interface_config_t slvcfg = {
-        .spics_io_num = -1,
-        .flags = SPI_SLAVE_BIT_LSBFIRST,
-        .queue_size = 1,
-        .mode = 3,                    //CPOL=1, CPHA=1
-        .post_setup_cb = 0,
-        .post_trans_cb = 0,
-    };
-
-    // initialize SPI slave interface
-    err = spi_slave_initialize(RCV_HOST, &buscfg, &slvcfg, SPI_DMA_CH_AUTO);    // can't disable DMA. no comms if you do...
-    ESP_ERROR_CHECK(err);
-
-    // Initialise CS to 1 (deselect ourselves as peripheral). RMT interrupt will handle CS after this
-    esp_rom_gpio_connect_in_signal(GPIO_MATRIX_CONST_ONE_INPUT, spi_periph_signal[RCV_HOST].spics_in, false);
-
-    // Set up RMT, used to detect clock idle for generating our own chip select signal
-    rmt_rx_channel_config_t rmt_rx_cfg = {};
-    rmt_rx_cfg.gpio_num          = static_cast<gpio_num_t>(config.sclk_pin);
-    rmt_rx_cfg.clk_src           = RMT_CLK_SRC_DEFAULT;
-    rmt_rx_cfg.resolution_hz     = 1000000;
-    rmt_rx_cfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
-    ESP_ERROR_CHECK(rmt_new_rx_channel(&rmt_rx_cfg, &rmt_rx_chan));
-
-    rmt_rx_event_callbacks_t rmt_cbs = {
-        .on_recv_done = rmt_on_recv_done_callback,
-    };
-    ESP_ERROR_CHECK(rmt_rx_register_event_callbacks(rmt_rx_chan, &rmt_cbs, NULL));
-
-    ESP_ERROR_CHECK(rmt_enable(rmt_rx_chan));
-
-    // Configure the RMT to trigger an interrupt after the clock is idle. The clock is idle between each frame of 40 ms
-    // with short frames and about 33ms with long frames.
-    // We set the max signal range to 1ms, so it is triggering after 1ms of no clock. We receive about 2 bytes per
-    // millisecond. This tolerance should be enough and will give us maximum time to process this frame and prepare the
-    // next.
-    // In the interrupt of rmt.cbs_on_recv_done, we toggle the CS line internally to mark the end/start of an SPI
-    // transaction to the hardware, as it won't work without.
-    rmt_recv_cfg.signal_range_max_ns = 1000000;
+    mosi_pin = config.mosi_pin;
+    miso_pin = config.miso_pin;
+    sclk_pin = config.sclk_pin;
+    frame_len = config.use_long_frame ? MHI_FRAME_LEN_LONG : MHI_FRAME_LEN_SHORT;
 
     gpio_config_t io_conf = {};
-    // Make sure the pin is configured as input only
     io_conf.mode = GPIO_MODE_INPUT;
-    io_conf.pin_bit_mask = (1ULL<<config.sclk_pin);
+    io_conf.pin_bit_mask = (1ULL << sclk_pin) | (1ULL << mosi_pin);
     io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-    gpio_config(&io_conf);
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
 
-#if SOC_GPIO_SUPPORT_PIN_GLITCH_FILTER
-    // Reported in issue #33 that this helps reducing frame errors
-    gpio_pin_glitch_filter_config_t clk_glitch_filter = {
-        .clk_src = GLITCH_FILTER_CLK_SRC_DEFAULT,
-        .gpio_num = static_cast<gpio_num_t>(config.sclk_pin),
-    };
-    gpio_glitch_filter_handle_t clk_glitch_filter_handle;
-    ESP_ERROR_CHECK(gpio_new_pin_glitch_filter(&clk_glitch_filter, &clk_glitch_filter_handle));
-    ESP_ERROR_CHECK(gpio_glitch_filter_enable(clk_glitch_filter_handle));
-#endif
+    io_conf.mode = GPIO_MODE_OUTPUT;
+    io_conf.pin_bit_mask = 1ULL << miso_pin;
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    ESP_ERROR_CHECK(gpio_set_drive_capability(static_cast<gpio_num_t>(miso_pin), GPIO_DRIVE_CAP_3));
+    gpio_write(miso_pin, false);
 
+#if CONFIG_FREERTOS_UNICORE
     mhi_comm_task_handle = xTaskCreateStatic(mhi_comm_task, "mhi_comm_task", STACK_SIZE, NULL, 10, xStack, &xTaskBuffer);
+#else
+    mhi_comm_task_handle = xTaskCreateStaticPinnedToCore(
+        mhi_comm_task, "mhi_comm_task", STACK_SIZE, NULL, 10, xStack, &xTaskBuffer, 1);
+#endif
 }
 } //namespace mhi_ac
