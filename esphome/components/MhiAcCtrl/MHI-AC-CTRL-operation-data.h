@@ -297,8 +297,7 @@ namespace operation_data {
           ESP_LOGD("MHI-AC-CTRL-Operation-Data", "Got: %s", x->name());
           x->update(mosi_frame);
           match_found = true;
-          // Assumes we received the thing we requested an only one thing per request
-          this->request_next = true;
+          if(x == this->get_all()[this->cycle_index]) this->request_next = true;
           break;
         }
       }
