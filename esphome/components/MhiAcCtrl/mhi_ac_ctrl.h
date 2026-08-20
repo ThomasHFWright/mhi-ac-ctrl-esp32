@@ -70,6 +70,15 @@ public:
 
     void loop() {
         if(mhi_ac::active_mode_get()) {
+            auto& operation_data = mhi_ac::operation_data_state;
+            if(!operation_data.value_semaphore_take()) return;
+            const bool current_expired = !operation_data.current_.has_value()
+                || operation_data.current_.age < esp_timer_get_time() - 60LL * 1000 * 1000;
+            operation_data.value_semaphore_give();
+            if(current_expired) {
+                if(!std::isnan(get_raw_state())) this->publish_state(NAN);
+                return;
+            }
             uint32_t new_power = mhi_ac::energy.get_power();
             if(new_power != last_power || std::isnan(get_raw_state())) {
                 last_power = new_power;
